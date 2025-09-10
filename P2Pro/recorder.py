@@ -4,11 +4,9 @@ import time
 import pyaudio
 import wave
 import os
-import subprocess
 import logging
-
+import cv2
 import numpy as np
-import ffmpeg
 
 import P2Pro.util as util
 
@@ -70,96 +68,85 @@ class VideoRecorder:
         pass
 
     def rec_thread(self):
-        while self.input_queue.empty():
-            time.sleep(0.01)
-            pass
-
-        # TODO: metadata
-
-        frame = self.input_queue.queue[0]  # peek first element in queue
-        rgb_resolution = frame['rgb_data'].shape
-        therm_resolution = frame['thermal_data'].shape
-
-        proc_rgb: subprocess.Popen = (
-            ffmpeg
-            .input('pipe:', format='rawvideo', pix_fmt='rgb24', s=f'{rgb_resolution[1]}x{rgb_resolution[0]}', use_wallclock_as_timestamps='1')
-            .output(self.path + '.rgb.mkv', vcodec='libx264', crf='16')
-            .overwrite_output()
-            .run_async(pipe_stdin=True, pipe_stdout=True, pipe_stderr=True)
-        )
-        util.PipeLogger(proc_rgb.stdout, log.debug)
-        util.PipeLogger(proc_rgb.stderr, log.debug)
-
-        if self.with_radiometry:
-            proc_therm: subprocess.Popen = (
-                ffmpeg
-                .input('pipe:', format='rawvideo', pix_fmt='gray16le', s=f'{therm_resolution[1]}x{therm_resolution[0]}', use_wallclock_as_timestamps='1')
-                .output(self.path + '.therm.mkv', vcodec='ffv1')
-                .overwrite_output()
-                .run_async(pipe_stdin=True, pipe_stdout=True, pipe_stderr=True)
-            )
-            util.PipeLogger(proc_therm.stdout, log.debug)
-            util.PipeLogger(proc_therm.stderr, log.debug)
-
-        if self.with_audio:
-            proc_audio = AudioRecorder(self.path)
-            proc_audio.start()
-
-        while self.rec_running:
-            try:
-                frame = self.input_queue.get(True, 0.1)
-            except queue.Empty:
-                continue
-
-            proc_rgb.stdin.write(frame['rgb_data'].astype(np.uint8).tobytes())
-            if self.with_radiometry:
-                proc_therm.stdin.write(frame['thermal_data'].astype(np.uint16).tobytes())
-
-        if self.with_audio:
-            proc_audio.stop()
-
-        proc_rgb.stdin.close()
-        proc_rgb.wait()
-
-        if self.with_radiometry:
-            proc_therm.stdin.close()
-            proc_therm.wait()
-
-        # merge files
-        in_streams = [ffmpeg.input(self.path + '.rgb.mkv')]
-        if self.with_radiometry:
-            in_streams.append(ffmpeg.input(self.path + '.therm.mkv'))
-        if self.with_audio:
-            in_streams.append(ffmpeg.input(self.path + '.wav'))
-
-        out = ffmpeg.output(
-            *in_streams,
-            self.path + '.mkv',
-            vcodec='copy',
-            acodec='aac',
-            map_metadata=-1,
-        )
-        ret, err = out.run(overwrite_output=True, capture_stdout=True, capture_stderr=True)
-        log.debug(ret.decode('utf-8'))
-        log.debug(err.decode('utf-8'))
+        writer_rgb = None
+        writer_therm = None
+        proc_audio = None
+        initialized = False
 
         try:
-            os.remove(self.path + '.rgb.mkv')
-            if self.with_radiometry:
-                os.remove(self.path + '.therm.mkv')
-            if self.with_audio:
-                os.remove(self.path + '.wav')
-        except FileNotFoundError:
-            log.warn("Failed to remove one or more temporary recording files")
+            while self.rec_running:
+                try:
+                    frame = self.input_queue.get(True, 0.2)
+                except queue.Empty:
+                    continue # Keep waiting for a frame while rec_running is true
 
-        log.info(f"Recording finished.")
+                # First frame has arrived, initialize everything
+                if not initialized:
+                    log.info("First frame received, initializing writers...")
+                    rgb_resolution = frame['rgb_data'].shape
+                    fps = 25.0 # Assuming FPS
+
+                    # RGB Video Writer
+                    rgb_path = self.path + '.mp4'
+                    fourcc_rgb = cv2.VideoWriter_fourcc(*'mp4v')
+                    writer_rgb = cv2.VideoWriter(rgb_path, fourcc_rgb, fps, (rgb_resolution[1], rgb_resolution[0]), isColor=True)
+                    if not writer_rgb.isOpened():
+                        log.error("Could not open RGB video writer")
+                        break # Exit thread
+
+                    record_radiometry = self.with_radiometry and frame.get('thermal_data') is not None
+                    if self.with_radiometry and not record_radiometry:
+                        log.warning("Radiometry recording was enabled, but frame contains no thermal data.")
+
+                    if record_radiometry:
+                        therm_resolution = frame['thermal_data'].shape
+                        therm_path = self.path + '.therm.mkv'
+                        fourcc_therm = cv2.VideoWriter_fourcc(*'FFV1')
+                        writer_therm = cv2.VideoWriter(therm_path, fourcc_therm, fps, (therm_resolution[1], therm_resolution[0]), isColor=False)
+                        if not writer_therm.isOpened():
+                            log.error("Could not open thermal video writer")
+                            record_radiometry = False
+
+                    if self.with_audio:
+                        proc_audio = AudioRecorder(self.path)
+                        proc_audio.start()
+                    
+                    initialized = True
+                    log.info("Writers initialized.")
+
+                # Write frames
+                try:
+                    bgr_frame = cv2.cvtColor(frame['rgb_data'], cv2.COLOR_RGB2BGR)
+                    writer_rgb.write(bgr_frame)
+
+                    if writer_therm:
+                        writer_therm.write(frame['thermal_data'].astype(np.uint16))
+                except Exception as e:
+                    log.error(f"Error writing frame: {e}", exc_info=True)
+
+        finally:
+            if proc_audio:
+                proc_audio.stop()
+
+            if writer_rgb:
+                writer_rgb.release()
+                log.info(f"Recording finished. Main video file saved to: {self.path + '.mp4'}")
+
+            if writer_therm:
+                writer_therm.release()
+                log.info(f"Thermal data saved to: {self.path + '.therm.mkv'}")
+            
+            if self.with_audio and proc_audio:
+                log.info(f"Audio saved to: {self.path + '.wav'}")
+
 
     def start(self):
-        log.info(f"Starting video recording to file {self.path + '.mkv'} ...")
+        log.info(f"Starting video recording. Files will be saved with prefix '{self.path}'...")
         self.rec_running = True
         self.rec_thread = threading.Thread(target=self.rec_thread)
         self.rec_thread.start()
 
     def stop(self):
         self.rec_running = False
-        log.info(f"Stopping video recording, merging temp files...")
+        log.info(f"Stopping video recording...")
+        self.rec_thread.join()
